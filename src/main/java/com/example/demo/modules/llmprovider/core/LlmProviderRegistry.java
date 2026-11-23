@@ -135,14 +135,30 @@ public class LlmProviderRegistry {
         });
     }
 
+    static boolean isDashScope(String baseUrl) {
+        if (baseUrl == null) {
+            return false;
+        }
+        try {
+            String host = java.net.URI.create(baseUrl.trim()).getHost();
+            return host != null && host.toLowerCase().endsWith("dashscope.aliyuncs.com");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private ChatModel buildChatModel(String providerId) {
         ProviderConfig config = loadProviderOrThrow(providerId);
         OpenAIClient openAiClient = getOpenAiClient(providerId);
 
-        OpenAiChatOptions options = OpenAiChatOptions.builder()
+        var optionsBuilder = OpenAiChatOptions.builder()
                 .model(config.getModel())
-                .temperature(config.getTemperature() != null ? config.getTemperature() : 0.2)
-                .build();
+                .temperature(config.getTemperature() != null ? config.getTemperature() : 0.2);
+        if (isDashScope(config.getBaseUrl())) {
+            // 千问 3.x 默认开启思考模式，OpenAI 兼容接口通过请求体里的 enable_thinking 控制
+            optionsBuilder.extraBody(Map.of("enable_thinking", properties.isDashscopeEnableThinking()));
+        }
+        OpenAiChatOptions options = optionsBuilder.build();
 
         return OpenAiChatModel.builder()
                 .openAiClient(openAiClient)

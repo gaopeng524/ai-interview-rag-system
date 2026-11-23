@@ -286,6 +286,12 @@ public class KnowledgeBaseService {
         return scope.isEmpty() ? List.of() : searchService.search(query, scope, topK);
     }
 
+    /** 问答取上下文：在当前用户可访问的范围内，按 app.rag.pipeline 配置的链路检索 */
+    public List<Document> retrieveContext(String question, List<Long> knowledgeBaseIds, int topK, Long userId) {
+        List<Long> scope = resolveSearchScope(knowledgeBaseIds, userId);
+        return scope.isEmpty() ? List.of() : searchService.retrieveContext(question, scope, topK);
+    }
+
     public List<KnowledgeBaseDTO.SearchResultItem> searchSemantic(KnowledgeBaseDTO.SearchRequest request, Long userId) {
         if (request == null) return List.of();
         List<Long> scope = resolveSearchScope(request.knowledgeBaseIds(), userId);

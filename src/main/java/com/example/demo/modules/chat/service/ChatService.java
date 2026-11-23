@@ -147,7 +147,7 @@ public class ChatService {
         try {
             // 动态自适应搜索：短句宽召回、中长句精召回（Top-K 自动 2~4 档位）+ 相似度阈值过滤 + 确定性排序
             List<Document> docs = TraceManager.record("rag.vector.search", () -> {
-                List<Document> result = knowledgeBaseService.search(question, knowledgeBaseIds, 4, userId);
+                List<Document> result = knowledgeBaseService.retrieveContext(question, knowledgeBaseIds, 4, userId);
                 TraceManager.tag("candidateHitCount", result.size());
                 return result;
             });

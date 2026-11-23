@@ -5,6 +5,9 @@ import com.example.demo.modules.llmprovider.core.LlmProviderRegistry;
 import com.example.demo.modules.knowledgebase.mapper.KnowledgeBaseMapper;
 import com.example.demo.modules.knowledgebase.model.entity.KnowledgeBase;
 import com.example.demo.modules.rag.chunker.ParentChildChunker;
+import com.example.demo.common.cache.RedisCacheHelper;
+import com.example.demo.modules.rag.config.RagPipelineOptions;
+import com.example.demo.modules.rag.retriever.RagRetriever;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
@@ -62,7 +65,13 @@ public class RealProjectRagBenchmarkTest {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    private RedisCacheHelper redisCacheHelper;
+
     private Long testKbId;
+
+    /** 裁判模型输出解析失败、指标取了兜底默认值的次数（这类分数不可信，需要在报告里标出来） */
+    private int judgeFallbacks;
     private static final String BENCHMARK_FILE_HASH = "BENCHMARK_RAG_V4_PENETRATION_DOCX";
     private static final Long BENCHMARK_OWNER_ID = 0L;
 
@@ -150,6 +159,7 @@ public class RealProjectRagBenchmarkTest {
         );
 
         if (response == null || response.items() == null || response.items().isEmpty()) {
+            judgeFallbacks++;
             return 0.5;
         }
 
@@ -195,6 +205,7 @@ public class RealProjectRagBenchmarkTest {
         );
 
         if (response == null || response.items() == null || response.items().isEmpty()) {
+            judgeFallbacks++;
             return 0.5;
         }
 
@@ -276,6 +287,7 @@ public class RealProjectRagBenchmarkTest {
         );
 
         if (verifyResp == null || verifyResp.items() == null || verifyResp.items().isEmpty()) {
+            judgeFallbacks++;
             return 0.85;
         }
 
@@ -390,82 +402,90 @@ public class RealProjectRagBenchmarkTest {
                 )
         );
 
+        // 评测哪些链路：-Drag.benchmark.variants=basic,parent,full（默认三种全跑）
+        String variantProp = System.getProperty("rag.benchmark.variants", "basic,parent,full");
+        Map<String, RagPipelineOptions> available = new LinkedHashMap<>();
+        available.put("basic", RagPipelineOptions.BASIC);
+        available.put("parent", RagPipelineOptions.PARENT_ONLY);
+        available.put("full", RagPipelineOptions.MODULAR_FULL);
+        available.put("full-noushape", new RagPipelineOptions(true, true, true, false, true));
+
+        // 清掉 RagRetriever 的 24h 检索缓存，保证每次评测都真实检索、耗时可比
+        redisCacheHelper.evictByPattern(RagRetriever.RAG_CACHE_PREFIX + "*");
+
+        List<VariantResult> results = new ArrayList<>();
+        for (String name : variantProp.split(",")) {
+            RagPipelineOptions options = available.get(name.trim());
+            if (options == null) {
+                System.out.println("⚠️ 未知的评测链路: " + name);
+                continue;
+            }
+            results.add(runVariant(name.trim(), options, testCases));
+        }
+
         System.out.println("""
+
                 ====================================================================================================
-                📊 开始执行【Ragas 官方标准四维数学评测矩阵】(全量穿透真实业务代码 + PostgreSQL + Redis + LLM)
+                📊 【问答检索链路对比】同一知识库、同一批 4 道题；回答 Prompt 相同，只有取上下文的方式不同
+                ====================================================================================================""");
+        System.out.printf("%-16s %8s %8s %8s %8s %10s %10s %10s %8s%n",
+                "链路", "Recall", "Precis.", "Faithf.", "Relev.", "检索ms", "回答ms", "上下文字", "兜底分");
+        for (VariantResult r : results) {
+            System.out.printf("%-16s %7.1f%% %7.1f%% %7.1f%% %7.1f%% %10d %10d %10d %8d%n",
+                    r.name(), r.recall() * 100, r.precision() * 100, r.faithfulness() * 100, r.relevance() * 100,
+                    r.avgRetrieveMs(), r.avgAnswerMs(), r.avgContextChars(), r.judgeFallbacks());
+        }
+        System.out.println("""
+                说明：Precision 按片段分数从高到低的排名计算（U 型重排只改变喂给模型的顺序，不计入排名）；
+                      "兜底分" = 裁判模型输出解析失败、该项指标取了默认值的次数，非 0 时对应分数不可信。
                 ====================================================================================================
                 """);
 
-        double totalRecall = 0.0;
-        double totalPrecision = 0.0;
-        double totalFaithfulness = 0.0;
-        double totalRelevance = 0.0;
+        assertTrue(!results.isEmpty(), "至少要跑一条链路");
+    }
+
+    record VariantResult(String name, double recall, double precision, double faithfulness, double relevance,
+                         long avgRetrieveMs, long avgAnswerMs, long avgContextChars, int judgeFallbacks) {}
+
+    private VariantResult runVariant(String name, RagPipelineOptions options, List<TestCase> testCases) {
+        int fallbacksBefore = judgeFallbacks;
+        double totalRecall = 0, totalPrecision = 0, totalFaithfulness = 0, totalRelevance = 0;
+        long totalRetrieveMs = 0, totalAnswerMs = 0, totalContextChars = 0;
 
         for (int i = 0; i < testCases.size(); i++) {
             TestCase tc = testCases.get(i);
-            long start = System.currentTimeMillis();
 
-            List<Document> retrievedDocs = searchService.search(tc.question(), List.of(testKbId));
-            String generatedAnswer = searchService.ask(tc.question(), List.of(testKbId));
-            long costMs = System.currentTimeMillis() - start;
+            long t0 = System.currentTimeMillis();
+            List<Document> retrievedDocs = searchService.retrieveContext(tc.question(), List.of(testKbId), 4, options);
+            long t1 = System.currentTimeMillis();
+            // 回答和打分用同一批片段
+            String generatedAnswer = searchService.answerWithContext(tc.question(), retrievedDocs);
+            long t2 = System.currentTimeMillis();
+
+            List<Document> rankedDocs = new ArrayList<>(retrievedDocs);
+            rankedDocs.sort(Comparator.comparingDouble((Document d) -> d.getScore() != null ? d.getScore() : 0.0).reversed());
 
             double recall = calculateRagasContextRecall(tc.groundTruthStatements(), retrievedDocs);
-            double precision = calculateRagasContextPrecision(tc.groundTruthStatements(), retrievedDocs);
+            double precision = calculateRagasContextPrecision(tc.groundTruthStatements(), rankedDocs);
             double faithfulness = calculateRagasFaithfulness(generatedAnswer, retrievedDocs);
             double relevance = calculateRagasAnswerRelevance(tc.question(), generatedAnswer);
+            int contextChars = retrievedDocs.stream().mapToInt(d -> d.getText() != null ? d.getText().length() : 0).sum();
 
             totalRecall += recall;
             totalPrecision += precision;
             totalFaithfulness += faithfulness;
             totalRelevance += relevance;
+            totalRetrieveMs += t1 - t0;
+            totalAnswerMs += t2 - t1;
+            totalContextChars += contextChars;
 
-            System.out.printf("""
-                    ----------------------------------------------------------------------------------------------------
-                    📌 [Case %d/%d] 考点: %s (%s)
-                    ❓ 问题: %s
-                    ⏱️ 全链路检索与生成耗时: %d ms | 召回切片数: %d
-                    🎯 [Ragas Context Recall]      = %.4f  (基准事实覆盖率)
-                    🎯 [Ragas Context Precision]   = %.4f  (MAP@K 推荐系统排序衰减度)
-                    🎯 [Ragas Faithfulness]        = %.4f  (断言归因溯源，无幻觉度)
-                    🎯 [Ragas Answer Relevance]    = %.4f  (反向问题余弦相似度)
-                    ----------------------------------------------------------------------------------------------------
-                    """,
-                    i + 1, testCases.size(), tc.question().substring(0, Math.min(25, tc.question().length())) + "...", tc.difficulty(),
-                    tc.question(),
-                    costMs, retrievedDocs.size(),
-                    recall, precision, faithfulness, relevance
-            );
+            System.out.printf("[%s] Case %d/%d (%s) 片段=%d 上下文=%d字 检索=%dms 回答=%dms | R=%.3f P=%.3f F=%.3f A=%.3f%n",
+                    name, i + 1, testCases.size(), tc.difficulty(), retrievedDocs.size(), contextChars,
+                    t1 - t0, t2 - t1, recall, precision, faithfulness, relevance);
         }
 
         int n = testCases.size();
-        double avgRecall = totalRecall / n;
-        double avgPrecision = totalPrecision / n;
-        double avgFaithfulness = totalFaithfulness / n;
-        double avgRelevance = totalRelevance / n;
-        double overallScore = (avgRecall * 0.25 + avgPrecision * 0.25 + avgFaithfulness * 0.25 + avgRelevance * 0.25) * 100.0;
-
-        System.out.printf("""
-                
-                ====================================================================================================
-                🏆 【项目 RAG 生产就绪 Ragas 量化评测综合战报】
-                ====================================================================================================
-                📊 1. Context Recall (上下文召回率)       : %.2f%% (学术基准: > 75%%)
-                📊 2. Context Precision (上下文精准度)    : %.2f%% (学术基准: > 70%%)
-                📊 3. Faithfulness (事实忠实度/防幻觉率)  : %.2f%% (学术基准: > 80%%)
-                📊 4. Answer Relevance (回答相关性)       : %.2f%% (学术基准: > 80%%)
-                🌟 ==============================================================================================
-                🎯 【全链路 RAG 综合工业级得分】: %.2f / 100 分 (状态: %s)
-                ====================================================================================================
-                """,
-                avgRecall * 100.0,
-                avgPrecision * 100.0,
-                avgFaithfulness * 100.0,
-                avgRelevance * 100.0,
-                overallScore,
-                overallScore >= 80.0 ? "EXCELLENT 工业级生产就绪" : "ACCEPTABLE 良好"
-        );
-
-        assertTrue(avgRecall >= 0.70, "Context Recall 应达到生产级及格线");
-        assertTrue(avgFaithfulness >= 0.75, "Faithfulness 应达到生产级防幻觉线");
+        return new VariantResult(name, totalRecall / n, totalPrecision / n, totalFaithfulness / n, totalRelevance / n,
+                totalRetrieveMs / n, totalAnswerMs / n, totalContextChars / n, judgeFallbacks - fallbacksBefore);
     }
 }

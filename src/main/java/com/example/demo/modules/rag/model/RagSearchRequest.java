@@ -46,6 +46,10 @@ public class RagSearchRequest {
     @Builder.Default
     private Boolean enableUShapedRerank = true;
 
+    /** 是否把命中的子块还原为父块（默认 true） */
+    @Builder.Default
+    private Boolean enableParentExpansion = true;
+
     /** 指定使用的 LLM 供应商 */
     private String llmProvider;
 }

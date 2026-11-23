@@ -62,7 +62,9 @@ public class RagEngine {
         }
 
         // 🌟 3. 父子切片级联展开 (若切片带有 parent_content，自动按 parent_id 去重展开为完整父上下文)
-        List<RagDocument> expandedDocs = expandToParentContext(finalDocs);
+        List<RagDocument> expandedDocs = Boolean.FALSE.equals(request.getEnableParentExpansion())
+                ? finalDocs
+                : expandToParentContext(finalDocs);
 
         // 4. 组装增强上下文文本
         String assembledContext = contextAssembler.assembleContextText(expandedDocs);

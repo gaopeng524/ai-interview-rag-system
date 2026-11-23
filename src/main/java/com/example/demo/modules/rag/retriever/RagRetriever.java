@@ -9,6 +9,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.ai.vectorstore.filter.Filter;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import org.springframework.stereotype.Component;
 
@@ -38,7 +39,7 @@ public class RagRetriever {
     private final QueryExpander queryExpander;
 
     private static final Duration RAG_CACHE_TTL = Duration.ofHours(24);
-    private static final String RAG_CACHE_PREFIX = "cache:rag:vector:";
+    public static final String RAG_CACHE_PREFIX = "cache:rag:vector:";
 
     /**
      * 执行多路候选召回与去重
@@ -127,12 +128,11 @@ public class RagRetriever {
 
         // 1. 尝试数据库前置过滤
         try {
-            String filterExpr = buildKbFilterExpression(kbIds);
             SearchRequest request = SearchRequest.builder()
                     .query(query)
                     .topK(topK)
                     .similarityThreshold(minScore)
-                    .filterExpression(filterExpr)
+                    .filterExpression(buildKbFilterExpression(kbIds))
                     .build();
             List<Document> results = vectorStore.similaritySearch(request);
             if (results != null && !results.isEmpty()) {
@@ -165,6 +165,9 @@ public class RagRetriever {
     private boolean isDocInKnowledgeBases(Document doc, List<Long> knowledgeBaseIds) {
         if (doc == null || doc.getMetadata() == null) return false;
         Object kbId = doc.getMetadata().get("kb_id");
+        if (kbId == null) {
+            kbId = doc.getMetadata().get("knowledge_base_id");
+        }
         if (kbId == null) return false;
         try {
             Long id = Long.parseLong(kbId.toString());
@@ -174,12 +177,14 @@ public class RagRetriever {
         }
     }
 
-    private String buildKbFilterExpression(List<Long> knowledgeBaseIds) {
-        String values = knowledgeBaseIds.stream()
+    /** 入库时 kb_id / knowledge_base_id 以字符串写入元数据，这里按字符串匹配，和主链路保持一致 */
+    private Filter.Expression buildKbFilterExpression(List<Long> knowledgeBaseIds) {
+        Object[] ids = knowledgeBaseIds.stream()
                 .filter(Objects::nonNull)
                 .map(String::valueOf)
-                .collect(Collectors.joining(", "));
-        return "kb_id in [" + values + "]";
+                .toArray();
+        FilterExpressionBuilder b = new FilterExpressionBuilder();
+        return b.or(b.in("kb_id", ids), b.in("knowledge_base_id", ids)).build();
     }
 
     private String buildCacheKey(String query, List<Long> kbIds, int topK, double minScore) {

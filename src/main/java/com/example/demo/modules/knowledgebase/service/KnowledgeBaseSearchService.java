@@ -6,6 +6,12 @@ import com.example.demo.modules.knowledgebase.model.entity.KnowledgeBase;
 import com.example.demo.modules.chat.service.ChatResilienceService;
 import com.example.demo.modules.llmprovider.core.LlmProviderRegistry;
 import com.example.demo.common.ai.trace.TraceManager;
+import com.example.demo.common.cache.RedisCacheHelper;
+import com.example.demo.modules.rag.config.RagPipelineOptions;
+import com.example.demo.modules.rag.config.RagPipelineProperties;
+import com.example.demo.modules.rag.engine.RagEngine;
+import com.example.demo.modules.rag.model.RagSearchRequest;
+import com.example.demo.modules.rag.retriever.RagRetriever;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
@@ -34,6 +40,52 @@ public class KnowledgeBaseSearchService {
     private final KnowledgeBaseMapper knowledgeBaseMapper;
     private final LlmProviderRegistry llmProviderRegistry;
     private final ChatResilienceService chatResilienceService;
+    private final RagEngine ragEngine;
+    private final RagPipelineProperties ragPipelineProperties;
+    private final RedisCacheHelper redisCacheHelper;
+
+    /** 问答默认取的上下文片段数 */
+    private static final int ANSWER_TOP_K = 4;
+    private static final double ANSWER_MIN_SCORE = 0.3;
+
+    /**
+     * 为问答取上下文：按配置走基础链路或 RagEngine 链路。
+     * 语义检索接口、出题等非问答场景仍直接用 {@link #search}，不受开关影响。
+     */
+    public List<Document> retrieveContext(String question, List<Long> knowledgeBaseIds, int topK) {
+        return retrieveContext(question, knowledgeBaseIds, topK, ragPipelineProperties.options());
+    }
+
+    public List<Document> retrieveContext(String question, List<Long> knowledgeBaseIds, int topK, RagPipelineOptions options) {
+        int limit = topK > 0 ? topK : ANSWER_TOP_K;
+        if (options == null || !options.modular()) {
+            return search(question, knowledgeBaseIds, limit, ANSWER_MIN_SCORE);
+        }
+        if (question == null || question.isBlank()) {
+            return Collections.emptyList();
+        }
+
+        RagSearchRequest request = RagSearchRequest.builder()
+                .query(question)
+                .knowledgeBaseIds(knowledgeBaseIds)
+                .topK(limit)
+                .minScore(ANSWER_MIN_SCORE)
+                .enableQueryExpansion(options.queryExpansion())
+                .enableRerank(options.rerank())
+                .enableUShapedRerank(options.uShapedReorder())
+                .enableParentExpansion(options.parentExpansion())
+                .build();
+        try {
+            List<Document> docs = ragEngine.retrieveAsSpringAiDocuments(request);
+            TraceManager.tag("rag.pipeline", options.label());
+            TraceManager.tag("rag.hitCount", docs.size());
+            return docs;
+        } catch (Exception e) {
+            log.warn("RagEngine 检索失败，降级为基础链路: question={}, error={}", question, e.getMessage());
+            TraceManager.tag("rag.pipelineFallback", true);
+            return search(question, knowledgeBaseIds, limit, ANSWER_MIN_SCORE);
+        }
+    }
 
     public List<Document> search(String query, int topK) {
         return search(query, Collections.emptyList(), topK, 0.3);
@@ -196,7 +248,7 @@ public class KnowledgeBaseSearchService {
         List<Long> kbIds = request.knowledgeBaseIds();
         String question = request.question().trim();
 
-        List<Document> relevantDocs = search(question, kbIds);
+        List<Document> relevantDocs = retrieveContext(question, kbIds, ANSWER_TOP_K);
         if (relevantDocs.isEmpty()) {
             return Flux.just("抱歉，在选定的知识库中未检索到相关信息。请换一个更具体的关键词或补充上下文后再试。");
         }
@@ -224,10 +276,18 @@ public class KnowledgeBaseSearchService {
     }
 
     public String ask(String question, List<Long> knowledgeBaseIds) {
-        log.info("RAG 问答: question={}, kbIds={}", question, knowledgeBaseIds);
-        List<Document> relevantDocs = search(question, knowledgeBaseIds);
+        return ask(question, knowledgeBaseIds, ragPipelineProperties.options());
+    }
 
-        if (relevantDocs.isEmpty()) {
+    public String ask(String question, List<Long> knowledgeBaseIds, RagPipelineOptions options) {
+        log.info("RAG 问答: question={}, kbIds={}, pipeline={}", question, knowledgeBaseIds,
+                options != null ? options.label() : "basic");
+        return answerWithContext(question, retrieveContext(question, knowledgeBaseIds, ANSWER_TOP_K, options));
+    }
+
+    /** 用给定的上下文片段生成回答（评测时可先取上下文再回答，保证打分和回答用的是同一批片段） */
+    public String answerWithContext(String question, List<Document> relevantDocs) {
+        if (relevantDocs == null || relevantDocs.isEmpty()) {
             return "抱歉，在选定的知识库中未检索到相关信息。请换一个更具体的关键词或补充上下文后再试。";
         }
 
@@ -260,6 +320,8 @@ public class KnowledgeBaseSearchService {
 
     @CacheEvict(value = "rag_search_cache", allEntries = true)
     public void evictRagCache() {
+        // RagRetriever 自己的 24h 向量检索缓存也要一起清，否则删除 / 重建知识库后会读到旧切片
+        redisCacheHelper.evictByPattern(RagRetriever.RAG_CACHE_PREFIX + "*");
         log.info("[知识库检索] 已成功清空全部 RAG 检索缓存！");
     }
 

@@ -25,6 +25,13 @@ public class LlmProviderProperties {
     /** 额外可信的 HTTPS 模型供应商主机白名单 */
     private Set<String> additionalAllowedHosts = Set.of();
 
+    /**
+     * 是否开启通义千问 3.x 的思考模式（enable_thinking）。
+     * 默认关闭：思考模式会先输出大段推理过程，同样的打分请求耗时约 5 倍、输出 token 约 9 倍，
+     * 对问答、出题、结构化打分都没有必要。
+     */
+    private boolean dashscopeEnableThinking = false;
+
     public URI requireAllowedEndpoint(String baseUrl) {
         URI endpoint = parseEndpoint(baseUrl);
         if (endpoint != null) {

@@ -57,12 +57,22 @@ app:
     api-key: ${LLAMA_CLOUD_API_KEY:${LLAMAPARSE_API_KEY:}}
     base-url: https://api.cloud.llamaindex.ai/api/parsing
     timeout-seconds: 60
+  # 问答检索链路：basic = 向量召回子块直接作为上下文；modular = RagEngine（查询扩展 / LLM 重排 / U 型重排 / 父块还原，可单独开关）
+  rag:
+    pipeline: ${RAG_PIPELINE:basic}
+    query-expansion: ${RAG_QUERY_EXPANSION:true}
+    rerank: ${RAG_RERANK:true}
+    u-shaped-reorder: ${RAG_U_SHAPED_REORDER:true}
+    parent-expansion: ${RAG_PARENT_EXPANSION:true}
   mem0:
     base-url: ${MEM0_BASE_URL:http://localhost:8888/v1}
     enabled: ${MEM0_ENABLED:true}
   ai:
     additional-allowed-hosts: ${LLM_ALLOWED_HOSTS:}
-    default-provider: xiaomi
+    # 千问 3.x 思考模式，默认关闭（开启后同样请求约慢 5 倍）
+    dashscope-enable-thinking: ${DASHSCOPE_ENABLE_THINKING:false}
+    # 每次启动会把数据库里的默认模型同步成这里的值，所以改默认要改这里（或设 LLM_DEFAULT_PROVIDER）
+    default-provider: ${LLM_DEFAULT_PROVIDER:dashscope}
     providers:
       xiaomi:
         base-url: https://api.mimo.mi.com/v1
@@ -84,7 +94,7 @@ app:
       dashscope:
         base-url: https://dashscope.aliyuncs.com/compatible-mode
         api-key: ${DASHSCOPE_API_KEY:}
-        model: qwen-turbo
+        model: qwen3.8-max
         embedding-model: text-embedding-v3
         supports-embedding: true
 
