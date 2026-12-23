@@ -32,7 +32,6 @@ public class ChatMemoryService {
 
     private final StringRedisTemplate redisTemplate;
     private final ChatMessageMapper chatMessageMapper;
-    private final com.example.demo.modules.chat.mapper.ChatSessionMapper chatSessionMapper;
     private final AiStructuredClient aiStructuredClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -134,52 +133,50 @@ public class ChatMemoryService {
 
     /**
      * 异步增量滚动压缩前情提要（ConversationSummaryBufferMemory 核心引擎）
-     * 在后台静默运行，绝不阻塞前端用户打字响应
+     * 从第 1 轮起逐轮增量沉淀摘要，避免第 3 轮滑动窗口（4 条）淘汰第 1 轮时前两轮关键信息永久丢失。
+     * 在后台静默运行，绝不阻塞前端用户打字响应。
      */
     public void asyncCheckAndCompressSummary(Long sessionId, String userMsg, String assistantMsg) {
         if (sessionId == null || userMsg == null || assistantMsg == null) return;
 
-        CompletableFuture.runAsync(() -> {
-            try {
-                // 检查该会话累计的消息总数
-                int totalCount = (chatSessionMapper != null) ? chatSessionMapper.countMessagesBySessionId(sessionId) : 0;
-                // 只有当消息数超过滑动窗口 (>= 6 条，即至少 3 轮问答) 时才开始滚动压缩摘要
-                if (totalCount < 6) return;
+        CompletableFuture.runAsync(() -> compressSummary(sessionId, userMsg, assistantMsg));
+    }
 
-                String currentSummary = getSummary(sessionId);
+    void compressSummary(Long sessionId, String userMsg, String assistantMsg) {
+        try {
+            String currentSummary = getSummary(sessionId);
 
-                String prompt = String.format("""
-                        请将以下【新产生的一轮对话】增量合并到【现有的前情摘要】中，提炼出一段更完善但依然精练的会话前情提要。
-                        
-                        要求：
-                        1. 重点保留用户提到的开发环境（如JDK版本、框架）、核心技术需求、关键业务约束与重要结论。
-                        2. 忽略寒暄与无意义客套，字数严格控制在 80~150 字以内。
-                        3. 严禁任何多余的开场白或解释，直接输出合并后的纯摘要内容。
-                        
-                        【现有的前情摘要】：%s
-                        
-                        【新产生的一轮对话】：
-                        User: %s
-                        Assistant: %s
-                        """, currentSummary.isBlank() ? "暂无" : currentSummary, userMsg.trim(), assistantMsg.trim());
+            String prompt = String.format("""
+                    请将以下【新产生的一轮对话】增量合并到【现有的前情摘要】中，提炼出一段更完善但依然精练的会话前情提要。
+                    
+                    要求：
+                    1. 重点保留用户提到的开发环境（如JDK版本、框架）、核心技术需求、关键业务约束与重要结论。
+                    2. 忽略寒暄与无意义客套，字数严格控制在 80~150 字以内。
+                    3. 严禁任何多余的开场白或解释，直接输出合并后的纯摘要内容。
+                    
+                    【现有的前情摘要】：%s
+                    
+                    【新产生的一轮对话】：
+                    User: %s
+                    Assistant: %s
+                    """, currentSummary.isBlank() ? "暂无" : currentSummary, userMsg.trim(), assistantMsg.trim());
 
-                String newSummary = null;
-                if (aiStructuredClient != null) {
-                    newSummary = aiStructuredClient.callForStructured(
-                            prompt,
-                            new TypeReference<String>() {},
-                            () -> currentSummary
-                    );
-                }
-
-                if (newSummary != null && !newSummary.isBlank() && !newSummary.equals(currentSummary)) {
-                    updateSummary(sessionId, newSummary);
-                    log.info("📝 [滚动摘要增量更新] sessionId={}, 新摘要字数={}, 内容: {}", sessionId, newSummary.length(), newSummary);
-                }
-            } catch (Exception e) {
-                log.debug("异步滚动压缩会话摘要跳过: sessionId={}, error={}", sessionId, e.getMessage());
+            String newSummary = null;
+            if (aiStructuredClient != null) {
+                newSummary = aiStructuredClient.callForStructured(
+                        prompt,
+                        new TypeReference<String>() {},
+                        () -> currentSummary
+                );
             }
-        });
+
+            if (newSummary != null && !newSummary.isBlank() && !newSummary.equals(currentSummary)) {
+                updateSummary(sessionId, newSummary);
+                log.info("📝 [滚动摘要增量更新] sessionId={}, 新摘要字数={}, 内容: {}", sessionId, newSummary.length(), newSummary);
+            }
+        } catch (Exception e) {
+            log.debug("异步滚动压缩会话摘要跳过: sessionId={}, error={}", sessionId, e.getMessage());
+        }
     }
 
     /**

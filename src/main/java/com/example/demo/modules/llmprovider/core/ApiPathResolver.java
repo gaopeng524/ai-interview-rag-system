@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
 public final class ApiPathResolver {
 
     private static final int DEFAULT_CONNECT_TIMEOUT = 10000;
-    private static final int DEFAULT_READ_TIMEOUT = 300000;
+    private static final int DEFAULT_READ_TIMEOUT = 60000;
     private static final Pattern TRAILING_VERSION = Pattern.compile("/v\\d+[a-zA-Z0-9]*$");
 
     private ApiPathResolver() {

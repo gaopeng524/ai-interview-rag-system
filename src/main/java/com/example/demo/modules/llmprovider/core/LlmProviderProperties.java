@@ -32,6 +32,21 @@ public class LlmProviderProperties {
      */
     private boolean dashscopeEnableThinking = false;
 
+    /** 单次大模型请求跨供应商故障转移的最大尝试次数 */
+    private int maxFailoverAttempts = 3;
+
+    /** 单次大模型请求（同步 / 流式）的总超时预算（秒） */
+    private int requestTimeoutSeconds = 90;
+
+    /** 单次请求内允许工具调用的最大总次数（防模型死循环） */
+    private int toolMaxCallsPerRequest = 5;
+
+    /** 单次工具执行的超时上限（秒） */
+    private int toolPerCallTimeoutSeconds = 10;
+
+    /** 单次请求内所有工具调用共享的总超时预算（秒） */
+    private int toolTotalTimeoutSeconds = 60;
+
     public URI requireAllowedEndpoint(String baseUrl) {
         URI endpoint = parseEndpoint(baseUrl);
         if (endpoint != null) {

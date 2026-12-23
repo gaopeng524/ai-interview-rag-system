@@ -52,12 +52,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      mem0:
+        condition: service_started
     environment:
       DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-ai_chat}
       DB_USERNAME: postgres
       DB_PASSWORD: ${POSTGRES_PASSWORD:-123456}
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      MEM0_BASE_URL: ${MEM0_BASE_URL:-http://mem0:8888/v1}
+      MEM0_ENABLED: ${MEM0_ENABLED:-true}
       JWT_SECRET: ${JWT_SECRET:-}
       LLM_ALLOWED_HOSTS: ${LLM_ALLOWED_HOSTS:-}
     ports:
@@ -95,10 +99,12 @@ services:
       PG_USER: postgres
       PG_PASSWORD: ${POSTGRES_PASSWORD:-123456}
       PG_DATABASE: ${POSTGRES_DB:-ai_chat}
-      OPENAI_API_KEY: ${AI_API_KEY:-sk-dummy-key}
-      OPENAI_API_BASE: https://dashscope.aliyuncs.com/compatible-mode/v1
-      LLM_MODEL: qwen-turbo
-      EMBEDDING_MODEL: text-embedding-v3
+      OPENAI_API_KEY: ${AI_API_KEY:-}
+      OPENAI_BASE_URL: ${MEM0_OPENAI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      LLM_MODEL: ${MEM0_LLM_MODEL:-qwen-turbo}
+      EMBEDDING_MODEL: ${MEM0_EMBEDDING_MODEL:-text-embedding-v3}
+      EMBEDDING_DIMS: ${MEM0_EMBEDDING_DIMS:-1024}
+      MEM0_ALLOW_MEMORY_FALLBACK: ${MEM0_ALLOW_MEMORY_FALLBACK:-false}
     ports:
       - "8888:8888"
 

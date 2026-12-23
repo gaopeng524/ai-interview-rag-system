@@ -1,5 +1,6 @@
 package com.example.demo.modules.llmprovider.core;
 
+import com.example.demo.common.tool.ToolExecutionBudget;
 import com.example.demo.modules.llmprovider.core.LlmProviderProperties.ProviderConfig;
 import com.example.demo.modules.llmprovider.mapper.LlmProviderMapper;
 import com.openai.client.OpenAIClient;
@@ -15,12 +16,18 @@ import org.springframework.stereotype.Component;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.openai.OpenAiEmbeddingModel;
 import org.springframework.ai.openai.OpenAiEmbeddingOptions;
+import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 /**
@@ -36,6 +43,13 @@ import java.util.function.Function;
 @Slf4j
 @Component
 public class LlmProviderRegistry {
+
+    private static final AtomicInteger CALL_WORKER_SEQ = new AtomicInteger(1);
+    private static final ExecutorService LLM_CALL_EXECUTOR = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "llm-gateway-worker-" + CALL_WORKER_SEQ.getAndIncrement());
+        t.setDaemon(true);
+        return t;
+    });
 
     private final LlmProviderProperties properties;
     private final ApiKeyPool apiKeyPool;
@@ -124,8 +138,42 @@ public class LlmProviderRegistry {
         ProviderConfig config = loadProviderOrThrow(providerId);
         ChatModel chatModel = getChatModel(providerId);
         ChatClient.Builder builder = ChatClient.builder(chatModel);
-        builder.defaultAdvisors(new LlmCostMeterAdvisor(providerId, config.getModel()));
+        builder.defaultAdvisors(
+                new ToolExecutionBudgetAdvisor(
+                        getToolMaxCallsPerRequest(),
+                        getToolPerCallTimeout(),
+                        getToolTotalTimeout()),
+                new LlmCostMeterAdvisor(providerId, config.getModel())
+        );
         return builder.build();
+    }
+
+    public int getMaxFailoverAttempts() {
+        return properties != null && properties.getMaxFailoverAttempts() > 0
+                ? properties.getMaxFailoverAttempts() : 3;
+    }
+
+    public Duration getRequestTimeout() {
+        int sec = properties != null && properties.getRequestTimeoutSeconds() > 0
+                ? properties.getRequestTimeoutSeconds() : 90;
+        return Duration.ofSeconds(sec);
+    }
+
+    public int getToolMaxCallsPerRequest() {
+        return properties != null && properties.getToolMaxCallsPerRequest() > 0
+                ? properties.getToolMaxCallsPerRequest() : 5;
+    }
+
+    public Duration getToolPerCallTimeout() {
+        int sec = properties != null && properties.getToolPerCallTimeoutSeconds() > 0
+                ? properties.getToolPerCallTimeoutSeconds() : 10;
+        return Duration.ofSeconds(sec);
+    }
+
+    public Duration getToolTotalTimeout() {
+        int sec = properties != null && properties.getToolTotalTimeoutSeconds() > 0
+                ? properties.getToolTotalTimeoutSeconds() : 60;
+        return Duration.ofSeconds(sec);
     }
 
     private ChatModel getChatModel(String providerId) {
@@ -173,51 +221,157 @@ public class LlmProviderRegistry {
     // =========================================================================
 
     public <T> T executeWithFailover(String preferredProvider, Function<ChatClient, T> callFunction) {
+        return executeWithFailover(preferredProvider, callFunction, getMaxFailoverAttempts(), getRequestTimeout());
+    }
+
+    <T> T executeWithFailover(String preferredProvider,
+                              Function<ChatClient, T> callFunction,
+                              int maxAttempts,
+                              Duration totalTimeout) {
         List<String> failoverChain = getOrderedFailoverList(preferredProvider);
+        int allowedAttempts = Math.min(failoverChain.size(), Math.max(1, maxAttempts));
+        Duration effectiveTimeout = (totalTimeout != null && !totalTimeout.isNegative() && !totalTimeout.isZero())
+                ? totalTimeout : Duration.ofSeconds(90);
+        long deadlineNanos = System.nanoTime() + effectiveTimeout.toNanos();
         Exception lastException = null;
 
-        for (String providerId : failoverChain) {
+        for (int i = 0; i < allowedAttempts; i++) {
+            long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0L) {
+                throw new RuntimeException("大模型网关调用超过总超时上限(" + effectiveTimeout.toMillis() + "ms)", lastException);
+            }
+
+            String providerId = failoverChain.get(i);
+            final Duration attemptBudget = Duration.ofMillis(remainingMs);
+            Future<T> future = LLM_CALL_EXECUTOR.submit(() -> {
+                try (ToolExecutionBudget.Scope ignored = ToolExecutionBudget.open(
+                        getToolMaxCallsPerRequest(),
+                        getToolPerCallTimeout(),
+                        attemptBudget)) {
+                    ChatClient client = getChatClient(providerId);
+                    return callFunction.apply(client);
+                }
+            });
+
             try {
-                ChatClient client = getChatClient(providerId);
-                return callFunction.apply(client);
-            } catch (Exception e) {
-                log.warn("⚠️ [网关·故障转移] 供应商【{}】调用异常（{}），正在自动无感降级到下一个备用模型...",
-                        providerId, e.getMessage());
+                return future.get(remainingMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException te) {
+                future.cancel(true);
+                log.warn("⚠️ [网关·总超时熔断] 供应商【{}】执行超过剩余预算（{}ms），已中断请求", providerId, remainingMs);
+                throw new RuntimeException("大模型网关调用超过总超时上限(" + effectiveTimeout.toMillis() + "ms)", te);
+            } catch (InterruptedException ie) {
+                future.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("大模型网关调用被中断", ie);
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                log.warn("⚠️ [网关·故障转移] 供应商【{}】第 {}/{} 次尝试异常（{}），尝试降级...",
+                        providerId, i + 1, allowedAttempts, cause.getMessage());
                 try {
                     ProviderConfig cfg = loadProviderOrThrow(providerId);
                     apiKeyPool.markKeyCooldown(cfg.getApiKey());
                 } catch (Exception ignored) {}
-                lastException = e;
+                lastException = (cause instanceof Exception ex) ? ex : new RuntimeException(cause);
             }
         }
 
-        throw new RuntimeException("大模型网关故障转移耗尽：所有可用模型均调用失败，最后报错: " +
-                (lastException != null ? lastException.getMessage() : "未知"));
+        throw new RuntimeException("大模型网关故障转移耗尽（已尝试 " + allowedAttempts + " 次）：" +
+                (lastException != null ? lastException.getMessage() : "未知"), lastException);
     }
 
     public Flux<String> executeStreamWithFailover(String preferredProvider, Function<ChatClient, Flux<String>> streamFunction) {
+        return executeStreamWithFailover(preferredProvider, streamFunction, getMaxFailoverAttempts(), getRequestTimeout());
+    }
+
+    Flux<String> executeStreamWithFailover(String preferredProvider,
+                                           Function<ChatClient, Flux<String>> streamFunction,
+                                           int maxAttempts,
+                                           Duration totalTimeout) {
         List<String> failoverChain = getOrderedFailoverList(preferredProvider);
         if (failoverChain.isEmpty()) {
             return Flux.error(new IllegalStateException("没有可用的大模型供应商"));
         }
 
-        return executeStreamRecursive(failoverChain, 0, streamFunction);
+        int allowedAttempts = Math.min(failoverChain.size(), Math.max(1, maxAttempts));
+        List<String> cappedChain = failoverChain.subList(0, allowedAttempts);
+        Duration effectiveTimeout = (totalTimeout != null && !totalTimeout.isNegative() && !totalTimeout.isZero())
+                ? totalTimeout : Duration.ofSeconds(90);
+
+        AtomicBoolean outputStarted = new AtomicBoolean(false);
+        Flux<String> stream = executeStreamRecursive(cappedChain, 0, streamFunction, outputStarted);
+        return withTotalTimeout(stream, effectiveTimeout);
     }
 
-    private Flux<String> executeStreamRecursive(List<String> chain, int index, Function<ChatClient, Flux<String>> streamFunction) {
+    private Flux<String> executeStreamRecursive(List<String> chain,
+                                                int index,
+                                                Function<ChatClient, Flux<String>> streamFunction,
+                                                AtomicBoolean outputStarted) {
         if (index >= chain.size()) {
-            return Flux.error(new RuntimeException("大模型网关流式故障转移耗尽：所有供应商均失败"));
+            return Flux.error(new RuntimeException("大模型网关流式故障转移耗尽（最多尝试 " + chain.size() + " 次）"));
         }
 
         String providerId = chain.get(index);
         ChatClient client = getChatClient(providerId);
 
         return streamFunction.apply(client)
+                .doOnNext(chunk -> {
+                    if (chunk != null && !chunk.isEmpty()) {
+                        outputStarted.set(true);
+                    }
+                })
                 .onErrorResume(e -> {
-                    log.warn("⚠️ [网关·流式故障转移] 供应商【{}】异常（{}），正在自动降级到下一备用供应商...",
-                            providerId, e.getMessage());
-                    return executeStreamRecursive(chain, index + 1, streamFunction);
+                    if (outputStarted.get()) {
+                        log.warn("⚠️ [网关·流式中断] 供应商【{}】已输出首包后异常，禁止切换重发: {}", providerId, e.getMessage());
+                        return Flux.error(e);
+                    }
+                    log.warn("⚠️ [网关·流式故障转移] 供应商【{}】第 {}/{} 次尝试异常（{}），降级到下一备用供应商...",
+                            providerId, index + 1, chain.size(), e.getMessage());
+                    return executeStreamRecursive(chain, index + 1, streamFunction, outputStarted);
                 });
+    }
+
+    /**
+     * 为任意响应式流挂载绝对墙钟总超时：整条流耗时达到上限时立刻取消上游并抛出 {@link TimeoutException}，
+     * 防止慢速滴水式返回无限占住线程和连接。
+     */
+    public static <T> Flux<T> withTotalTimeout(Flux<T> source, Duration totalTimeout) {
+        long timeoutMs = Math.max(1L, totalTimeout.toMillis());
+        return Flux.create(sink -> {
+            AtomicBoolean finished = new AtomicBoolean(false);
+            Disposable.Swap upstream = Disposables.swap();
+            Disposable timer = Schedulers.parallel().schedule(() -> {
+                if (finished.compareAndSet(false, true)) {
+                    upstream.dispose();
+                    sink.error(new TimeoutException("流式请求超过总超时上限(" + timeoutMs + "ms)"));
+                }
+            }, timeoutMs, TimeUnit.MILLISECONDS);
+
+            sink.onDispose(() -> {
+                finished.set(true);
+                timer.dispose();
+                upstream.dispose();
+            });
+
+            upstream.update(source.subscribe(
+                    item -> {
+                        if (!finished.get()) {
+                            sink.next(item);
+                        }
+                    },
+                    err -> {
+                        if (finished.compareAndSet(false, true)) {
+                            timer.dispose();
+                            sink.error(err);
+                        }
+                    },
+                    () -> {
+                        if (finished.compareAndSet(false, true)) {
+                            timer.dispose();
+                            sink.complete();
+                        }
+                    }
+            ));
+        });
     }
 
     public List<String> getOrderedFailoverList(String preferredProvider) {
